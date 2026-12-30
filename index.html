@@ -162,7 +162,7 @@
       <button type="button" id="soundBtn" aria-pressed="true">音 オン</button>
     </div>
 
-    <div id="hint">潜ると珊瑚礁 ・ 礁の縁にイルカとアシカ ・ 北の深場にクジラ</div>
+    <div id="hint">潜ると珊瑚礁 ・ 正面にウミガメ ・ 礁の縁にイルカとアシカ ・ 北の深場にクジラ</div>
 
     <div id="swimBtns">
       <button type="button" id="btnRise" class="swimBtn">浮上</button>
@@ -2195,8 +2195,10 @@
       var turtleGroup = null;
       var turtleGroup2 = null;
       var turtleFlippers = [];
-      var turtleState = { a: 0.6, r: 26, y: -2.4 };
-      var turtleState2 = { a: 2.9, r: 40, y: -3.6 };
+      // both turtles start ahead of the spawn point (the player faces -Z);
+      // the second keeps a tight circuit that passes just in front of it
+      var turtleState = { a: -1.15, r: 26, y: -2.4 };
+      var turtleState2 = { a: -1.2, r: 5, y: -2.7, dz: 3.5 };
       var bubbleSrc = [];
       var sharkGroup = null;
       var sharkState = { a: 2.1, r: 100, y: -3.4 };
@@ -3279,7 +3281,7 @@
         // second turtle on a wider, slower circuit (clone shares geometry
         // and materials with the first — no extra build cost)
         turtleGroup2 = turtleGroup.clone();
-        turtleGroup2.scale.setScalar(0.82);
+        turtleGroup2.scale.setScalar(1.1);
         turtleGroup2.position.set(REEF_C.x - 24, turtleState2.y, REEF_C.z + 14);
         reefGroup.add(turtleGroup2);
         applyTurtleModel();
@@ -3787,9 +3789,9 @@
           turtleState2.a -= dt * 0.015;
           var ta2 = turtleState2.a;
           var t2x = REEF_C.x + Math.cos(ta2) * turtleState2.r;
-          var t2z = REEF_C.z + Math.sin(ta2) * turtleState2.r * 0.8;
+          var t2z = REEF_C.z + turtleState2.dz + Math.sin(ta2) * turtleState2.r * 0.8;
           var t2y = turtleState2.y + Math.sin(t * 0.19 + 2.0) * 0.6;
-          _fc.set(REEF_C.x + Math.cos(ta2 - 0.02) * turtleState2.r, t2y, REEF_C.z + Math.sin(ta2 - 0.02) * turtleState2.r * 0.8);
+          _fc.set(REEF_C.x + Math.cos(ta2 - 0.02) * turtleState2.r, t2y, REEF_C.z + turtleState2.dz + Math.sin(ta2 - 0.02) * turtleState2.r * 0.8);
           turtleGroup2.position.set(t2x, t2y, t2z);
           turtleGroup2.lookAt(_fc);
           turtleGroup2.rotateZ(Math.sin(t * 0.8) * 0.03);
