@@ -4780,15 +4780,15 @@
           // vertical: dive / surface — hold buttons, or E/Space up, Q/Shift down
           var diveIn = btnDive || keys.KeyQ || keys.ShiftLeft || keys.ShiftRight;
           var riseIn = btnRise || keys.KeyE || keys.Space;
-          if (diveIn) targetY -= 3.4 * dt;
-          if (riseIn) targetY += 3.4 * dt;
+          if (diveIn) targetY -= 4.6 * dt;
+          if (riseIn) targetY += 4.6 * dt;
           var minCamY = Math.max(seabedY(boatPos.x, boatPos.y) + 0.75, -17);
           targetY = Math.max(minCamY, Math.min(16, targetY));
           camY += (targetY - camY) * Math.min(1, dt * 2.8);
           if (camY < minCamY) camY = minCamY;
 
           // movement (WASD / arrows), relative to view yaw; slower underwater
-          var swimSpeed = camY < -0.2 ? 4.6 : 7;
+          var swimSpeed = camY < -0.2 ? 6.5 : 10;
           var mvx = 0, mvz = 0;
           var fwd = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
           var str = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
