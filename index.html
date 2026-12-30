@@ -734,7 +734,15 @@
         uShallow:    { value: new THREE.Color() },
         uSss:        { value: new THREE.Color() },
         uDetailAmp:  { value: 0.55 },
-        uMicro:      { value: 1.0 }
+        uMicro:      { value: 1.0 },
+        // see-through water: the scene below the surface is rendered to
+        // tScene/tDepth first (see renderFrame) and refracted in here
+        tScene:      { value: null },
+        tDepth:      { value: null },
+        uRes:        { value: new THREE.Vector2(1, 1) },
+        uNearFar:    { value: new THREE.Vector2(0.1, 5000) },
+        uRefr:       { value: 0 },
+        uHiQ:        { value: 1 }
       });
 
       var waterMat = new THREE.ShaderMaterial({
@@ -749,6 +757,7 @@
           'varying float vCrest;',
           'varying float vJacobian;',
           'varying float vChop;',
+          'varying float vViewZ;',
           'void addWave(vec2 d, float k, float amp, float steep, float omega, vec2 p,',
           '             inout vec3 disp, inout vec3 dPdx, inout vec3 dPdz, inout float crest, inout vec3 jj){',
           '  amp *= uAmpScale;',
@@ -783,7 +792,9 @@
           // lingering foam patches left where crossing peaks collapse
           '  vChop = clamp((1.0 - vJacobian) * 1.6 + max(crest - 0.55, 0.0) * 0.9, 0.0, 1.5);',
           '  vWorldPos = wp;',
-          '  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);',
+          '  vec4 mvp = viewMatrix * vec4(wp, 1.0);',
+          '  vViewZ = -mvp.z;',
+          '  gl_Position = projectionMatrix * mvp;',
           '}'
         ].join('\n'),
         fragmentShader: [
@@ -800,17 +811,48 @@
           'uniform vec3 uSss;',
           'uniform float uDetailAmp;',
           'uniform float uMicro;',
+          'uniform vec3 uCloudLit;',
+          'uniform vec3 uCloudShadow;',
+          'uniform vec3 uUWDeep;',
+          'uniform vec3 uUWLight;',
+          'uniform sampler2D tScene;',
+          'uniform sampler2D tDepth;',
+          'uniform vec2 uRes;',
+          'uniform vec2 uNearFar;',
+          'uniform float uRefr;',
+          'uniform float uHiQ;',
           'varying vec3 vWorldPos;',
           'varying vec3 vNormal;',
           'varying float vCrest;',
           'varying float vJacobian;',
           'varying float vChop;',
+          'varying float vViewZ;',
           NOISE_GLSL,
+          // The sky as the water sees it. Mirrors the sky dome shader: same
+          // gradient, same sun glow, same drifting cloud field (one fbm for
+          // coverage; the dome's second shading fbm is skipped because the
+          // waves blur it anyway) and the same haze band at the horizon, so
+          // reflections match what is actually overhead.
           'vec3 skyGrad(vec3 d){',
           '  vec3 col = mix(uHorizon, uZenith, pow(clamp(d.y, 0.0, 1.0), 0.55));',
           '  float s = max(dot(d, uSunDir), 0.0);',
           '  col += uSunColor * (pow(s, 24.0) * 0.22 + pow(s, 350.0) * 1.1) * uSunI;',
+          '  if (uHiQ > 0.5) {',
+          '    if (d.y > 0.004) {',
+          '      vec2 cuv = d.xz / (d.y + 0.22);',
+          '      vec2 drift = vec2(uTime * 0.006, uTime * 0.0023);',
+          '      float cmask = smoothstep(0.54, 0.74, fbm(cuv * 1.35 + drift));',
+          '      vec3 cloudCol = mix(uCloudShadow, uCloudLit, clamp(0.50 + pow(s, 3.0) * 0.5, 0.0, 1.0));',
+          '      cloudCol += uSunColor * pow(s, 10.0) * 0.22 * uSunI;',
+          '      col = mix(col, cloudCol, cmask * smoothstep(0.004, 0.16, d.y) * 0.88);',
+          '    }',
+          '    col = mix(uFogColor, col, smoothstep(-0.06, 0.10, d.y));',
+          '  }',
           '  return col;',
+          '}',
+          'float sceneViewZ(vec2 uv){',
+          '  float d = texture2D(tDepth, uv).x;',
+          '  return (uNearFar.x * uNearFar.y) / (uNearFar.y - d * (uNearFar.y - uNearFar.x));',
           '}',
           'vec2 wgrad(vec2 p, vec2 d, float freq, float speed, float amp, float t){',
           '  return d * (freq * amp * cos(freq * dot(d, p) + speed * t));',
@@ -841,34 +883,108 @@
           '}',
           'void main(){',
           '  vec3 V = normalize(cameraPosition - vWorldPos);',
+          '  float dist = length(cameraPosition - vWorldPos);',
+          // Far away one pixel spans many ripples: the fine normal detail
+          // would only alias into noise there, so it fades out with distance
+          // and is carried as micro-facet roughness instead (dfade drives
+          // both) — the far sea turns into a soft sheen, not a sparkle storm.
+          '  float dfade = exp(-dist * 0.011);',
           '  vec2 g = detailGrad(vWorldPos.xz, uTime);',
-          '  vec3 N = normalize(vNormal + vec3(g.x, 0.0, g.y) * uDetailAmp);',
-          '  float ndv = max(dot(N, V), 0.0);',
-          '  float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);',
-          '  vec3 R = reflect(-V, N);',
-          '  R.y = abs(R.y);',
-          '  vec3 refl = skyGrad(normalize(R));',
+          '  vec3 N = normalize(vNormal + vec3(g.x, 0.0, g.y) * uDetailAmp * (0.22 + 0.78 * dfade));',
+          // sub-pixel wavelets average out toward the mean plane with distance
+          '  N = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.42 * (1.0 - dfade)));',
           '  float crestN = clamp(vCrest * 0.85 + 0.5, 0.0, 1.0);',
           '  float ndl = max(dot(N, uSunDir), 0.0);',
+          '  vec3 col;',
+          '  if (gl_FrontFacing) {',
+          '    float ndv = max(dot(N, V), 0.0);',
+          '    float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);',
+          '    vec3 R = reflect(-V, N);',
+          '    R.y = abs(R.y);',
+          '    vec3 refl = skyGrad(normalize(R));',
           // body color leans on view angle: dark depth looking down into the
           // water, shallow tint only near crests — no uniform candy translucency
-          '  vec3 body = mix(uDeep, uShallow, crestN * crestN * 0.5);',
-          '  body *= (0.30 + 0.70 * (0.35 + 0.65 * ndl) * (0.55 + 0.45 * uSunI * 0.5)) * (0.55 + 0.45 * ndv);',
-          '  vec3 col = mix(body, refl, clamp(fres, 0.0, 1.0));',
+          '    vec3 body = mix(uDeep, uShallow, crestN * crestN * 0.5);',
+          '    body *= (0.30 + 0.70 * (0.35 + 0.65 * ndl) * (0.55 + 0.45 * uSunI * 0.5)) * (0.55 + 0.45 * ndv);',
+          // see-through water: look up what lies under this pixel in the
+          // pre-rendered scene, wobbled by the surface normal (refraction),
+          // then absorb it by the length of water the light crossed
+          // (Beer-Lambert: red dies within metres, blue-green carries on).
+          // Shallow sand therefore shows through turquoise and deep water
+          // falls back to the body colour — no hand-painted depth tint.
+          '    if (uRefr > 0.5) {',
+          '      vec2 suv = gl_FragCoord.xy / uRes;',
+          '      float thick0 = sceneViewZ(suv) - vViewZ;',
+          '      vec2 vn = (viewMatrix * vec4(N, 0.0)).xy - (viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xy;',
+          '      vec2 ruv = suv + vn * (0.085 * clamp(thick0 * 0.3, 0.0, 1.0) / (1.0 + vViewZ * 0.045));',
+          '      ruv = clamp(ruv, vec2(0.002), vec2(0.998));',
+          '      float sz = sceneViewZ(ruv);',
+          // never bend the lookup onto something in front of the surface
+          '      if (sz < vViewZ + 0.02) { ruv = suv; sz = vViewZ + max(thick0, 0.0); }',
+          '      float sceneDist = dist * sz / max(vViewZ, 0.001);',
+          '      float depthV = max(vWorldPos.y - (cameraPosition.y - V.y * sceneDist), 0.0);',
+          // refracted rays can never run flatter than ~48 degrees under
+          // water, so even at a grazing view the path stays short
+          '      float cosT = sqrt(1.0 - (1.0 - V.y * V.y) / 1.777);',
+          '      float pathLen = depthV / max(cosT, 0.2) + depthV * 0.6;',
+          '      vec3 trans = exp(-vec3(0.24, 0.070, 0.050) * pathLen);',
+          '      vec3 under = texture2D(tScene, ruv).rgb;',
+          // light scattered back by the water column itself: sunlit
+          // blue-green over shallows, settling to the open-sea body colour
+          // as the column gets long — dark reef reads teal, never black
+          '      vec3 scat = mix(uShallow * 0.85 + uSss * 0.30, uDeep, 1.0 - exp(-pathLen * 0.045));',
+          '      scat *= 0.30 + 0.70 * (0.55 + 0.45 * uSunI * 0.5);',
+          '      body = under * trans + mix(scat, body, 1.0 - exp(-pathLen * 0.03)) * (1.0 - trans);',
+          '    }',
+          '    col = mix(body, refl, clamp(fres, 0.0, 1.0));',
           // subsurface scattering tint: kept subtle so it reads as water, not resin
-          '  vec3 sssDir = normalize(uSunDir + vec3(0.0, -0.4, 0.0));',
-          '  float sssAmt = pow(max(dot(V, -sssDir), 0.0), 3.0) * crestN * crestN;',
-          '  col += uSss * sssAmt * uSunI * 0.16;',
-          // sun specular: per-pixel roughness variation breaks the sheen up;
-          // glitter uses two counter-scrolling noise fields so it twinkles
-          '  vec3 H = normalize(V + uSunDir);',
-          '  float ndh = max(dot(N, H), 0.0);',
-          '  float rough = vnoise(vWorldPos.xz * 1.7 + vec2(uTime * 0.31, -uTime * 0.23));',
-          '  float glit = vnoise(vWorldPos.xz * 14.0 + vec2(uTime * 2.6, -uTime * 1.9))',
-          '             * vnoise(vWorldPos.xz * 21.0 - vec2(uTime * 3.4, uTime * 2.2));',
-          '  float sparkle = 0.45 + 2.6 * glit * glit;',
-          '  float spec = (pow(ndh, mix(340.0, 900.0, rough)) * 3.4 * sparkle + pow(ndh, 90.0) * 0.20) * uSunI;',
-          '  col += uSunColor * spec;',
+          '    vec3 sssDir = normalize(uSunDir + vec3(0.0, -0.4, 0.0));',
+          '    float sssAmt = pow(max(dot(V, -sssDir), 0.0), 3.0) * crestN * crestN;',
+          '    col += uSss * sssAmt * uSunI * 0.16;',
+          // sun glitter: GGX micro-facet lobe. Roughness is low up close
+          // (tight dancing glints, broken up by two counter-scrolling noise
+          // fields) and grows with distance, which stretches the highlight
+          // into the long glitter path toward the horizon.
+          '    vec3 H = normalize(V + uSunDir);',
+          '    float ndh = max(dot(N, H), 0.0);',
+          '    float rough = vnoise(vWorldPos.xz * 1.7 + vec2(uTime * 0.31, -uTime * 0.23));',
+          '    float glit = vnoise(vWorldPos.xz * 14.0 + vec2(uTime * 2.6, -uTime * 1.9))',
+          '               * vnoise(vWorldPos.xz * 21.0 - vec2(uTime * 3.4, uTime * 2.2));',
+          '    float sparkle = mix(1.0, 0.45 + 2.6 * glit * glit, dfade);',
+          '    float alpha = mix(0.19, mix(0.040, 0.075, rough), dfade);',
+          '    float a2 = alpha * alpha;',
+          '    float dd = ndh * ndh * (a2 - 1.0) + 1.0;',
+          '    float D = a2 / (3.14159 * dd * dd);',
+          '    float fh = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);',
+          '    float vis = 0.25 / (max(ndl, 0.12) * max(ndv, 0.12));',
+          '    float spec = min(D * fh * vis * sparkle, 14.0) * uSunI * 0.55;',
+          '    col += uSunColor * spec;',
+          '  } else {',
+          // Seen from below, the surface is not a mirror of the sky: light
+          // from the whole sky is squeezed into a cone ~97 degrees wide
+          // overhead (Snell's window). Outside it the surface reflects the
+          // water body back (total internal reflection). The wave normals
+          // make the rim of the window ripple and tear.
+          '    vec3 Nd = -N;',
+          '    vec3 I = -V;',
+          '    vec3 T = refract(I, Nd, 1.333);',
+          '    vec3 Rd = reflect(I, Nd);',
+          '    Rd.y = -abs(Rd.y);',
+          '    vec3 mirror = mix(uUWDeep, uUWLight, pow(clamp(Rd.y * 0.5 + 0.5, 0.0, 1.0), 1.5));',
+          '    mirror = mix(mirror, uFogColor, 0.35) * (0.80 + 0.35 * crestN);',
+          '    if (dot(T, T) < 0.5) {',
+          '      col = mirror;',
+          '    } else {',
+          '      T = normalize(T);',
+          '      T.y = abs(T.y);',
+          '      float cosA = clamp(dot(T, N), 0.0, 1.0);',
+          '      float fT = 0.02 + 0.98 * pow(1.0 - cosA, 5.0);',
+          '      vec3 skyT = skyGrad(T);',
+          '      float sT = max(dot(T, uSunDir), 0.0);',
+          '      skyT += uSunColor * smoothstep(0.9985, 0.9996, sT) * 6.0 * uSunI;',
+          '      col = mix(skyT * 0.92, mirror, fT);',
+          '    }',
+          '  }',
           // foam: broken lace, never a solid sheet, and never a shape that
           // slides. Coverage comes from the wave field itself (surface
           // folding + crests), so foam is born where a crest breaks or two
@@ -893,10 +1009,7 @@
           '  vec3 foamCol = vec3(0.88, 0.94, 0.97) * (0.35 + 0.65 * (0.4 + 0.6 * ndl)) * (0.6 + 0.4 * uSunI * 0.5) * (0.82 + 0.30 * bub);',
           // partial-alpha cap: water always shows through the lace
           '  col = mix(col, foamCol, clamp(foam, 0.0, 1.0) * 0.72);',
-          // seen from below (snorkeling), the surface is a bright ceiling
-          '  if (!gl_FrontFacing) col *= 1.15;',
           // exp2 fog to horizon
-          '  float dist = length(cameraPosition - vWorldPos);',
           '  float fogF = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);',
           '  col = mix(col, uFogColor, clamp(fogF, 0.0, 1.0));',
           '  gl_FragColor = vec4(col, 1.0);',
@@ -3656,10 +3769,10 @@
         // and every school count ~3x きれい; atlas 4096; detail tier 4
         // disables every LOD-style reduction (see segFor, and the adaptive
         // pixel-ratio step-down in the frame loop, which skips this tier).
-        ultra: { prCap: 99, seg: 1024, detailAmp: 0.85, micro: 1.6, fpsCap: 0, spray: 2600, fishA: 288, fishB: 162, fishC: 192, big: 30, anthias: 450, chromis: 216, fusilier: 126, tinyLife: 1, density: 3.15, detail: 4, dolphins: 10, seaLions: 4, atlas: 4096 },
-        max: { prCap: 2.25, seg: 320, detailAmp: 0.62, micro: 1.0, fpsCap: 0,  spray: 1400, fishA: 96, fishB: 54, fishC: 64, big: 10, anthias: 150, chromis: 72, fusilier: 42, tinyLife: 1, density: 1.05, detail: 3, dolphins: 5, seaLions: 2 },
-        mid: { prCap: 1.5, seg: 192, detailAmp: 0.56, micro: 0.55, fpsCap: 0,  spray: 550, fishA: 42, fishB: 24, fishC: 28, big: 6, anthias: 55, chromis: 28, fusilier: 16, tinyLife: 1, density: 0.7, detail: 2, dolphins: 3, seaLions: 2 },
-        low: { prCap: 1.0, seg: 128, detailAmp: 0.42, micro: 0.0,  fpsCap: 30, spray: 260, fishA: 24, fishB: 14, fishC: 16, big: 4, anthias: 30, chromis: 14, fusilier: 8, tinyLife: 0, density: 0.45, detail: 1, dolphins: 2, seaLions: 1 }
+        ultra: { prCap: 99, seg: 1024, detailAmp: 0.85, micro: 1.6, fpsCap: 0, spray: 2600, fishA: 288, fishB: 162, fishC: 192, big: 30, anthias: 450, chromis: 216, fusilier: 126, tinyLife: 1, density: 3.15, detail: 4, dolphins: 10, seaLions: 4, atlas: 4096, refr: 1.0, post: true },
+        max: { prCap: 2.25, seg: 320, detailAmp: 0.62, micro: 1.0, fpsCap: 0,  spray: 1400, fishA: 96, fishB: 54, fishC: 64, big: 10, anthias: 150, chromis: 72, fusilier: 42, tinyLife: 1, density: 1.05, detail: 3, dolphins: 5, seaLions: 2, refr: 0.75, post: true },
+        mid: { prCap: 1.5, seg: 192, detailAmp: 0.56, micro: 0.55, fpsCap: 0,  spray: 550, fishA: 42, fishB: 24, fishC: 28, big: 6, anthias: 55, chromis: 28, fusilier: 16, tinyLife: 1, density: 0.7, detail: 2, dolphins: 3, seaLions: 2, refr: 0.5, post: true },
+        low: { prCap: 1.0, seg: 128, detailAmp: 0.42, micro: 0.0,  fpsCap: 30, spray: 260, fishA: 24, fishB: 14, fishC: 16, big: 4, anthias: 30, chromis: 14, fusilier: 8, tinyLife: 0, density: 0.45, detail: 1, dolphins: 2, seaLions: 1, refr: 0, post: false }
       };
       var qualityName = 'max';
       var prScale = 1.0; // adaptive safety step-down multiplier (severe stutter only)
@@ -3672,6 +3785,7 @@
         buildWater(q.seg);
         waterUniforms.uDetailAmp.value = q.detailAmp * (0.55 + 0.45 * waveScale);
         waterUniforms.uMicro.value = q.micro;
+        waterUniforms.uHiQ.value = name === 'low' ? 0 : 1;
         sprayBudget = q.spray;
         buildReefWorld();
         onResize();
@@ -4139,6 +4253,79 @@
         }
       }
 
+      /* ================= render pipeline: see-through water + bloom =================
+         Two additions on top of the plain scene render, both skipped on
+         軽い (and whenever the GPU cannot render to half-float targets),
+         where the frame is drawn directly to the canvas exactly as before:
+
+         1. Refraction pre-pass. While the camera is above (or at) the
+            surface, everything except the water, sky and spray is drawn
+            into refrRT (linear HDR colour + depth), at a per-tier fraction
+            of the canvas resolution. The water shader samples it to show
+            the reef and sand through the surface. Fully submerged, the
+            pass is skipped: the underside of the surface is computed
+            analytically (Snell's window) and needs no pre-pass.
+
+         2. HDR + bloom. The scene is drawn into a multisampled half-float
+            target instead of the canvas. Three.js skips per-material tone
+            mapping and sRGB encoding for render targets, so that buffer
+            holds linear light; UnrealBloomPass spreads only what is
+            brighter than white (sun disc, glitter), and OutputPass applies
+            the same ACES tone mapping + exposure the materials used to. */
+      var fx = { ok: false, composer: null, bloom: null, refrRT: null, w: 0, h: 0, rw: 0, rh: 0 };
+      var _bufSize = new THREE.Vector2();
+      (function initFx() {
+        try {
+          var gl = renderer.getContext();
+          if (!(typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext)) return;
+          if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) return;
+          if (!THREE.EffectComposer || !THREE.RenderPass || !THREE.UnrealBloomPass || !THREE.OutputPass) return;
+          renderer.getDrawingBufferSize(_bufSize);
+          var w = Math.max(2, _bufSize.x), h = Math.max(2, _bufSize.y);
+          var mainRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 4 });
+          fx.composer = new THREE.EffectComposer(renderer, mainRT);
+          fx.composer.addPass(new THREE.RenderPass(scene, camera));
+          // strength, radius, threshold (linear light; 1.0 = display white)
+          fx.bloom = new THREE.UnrealBloomPass(new THREE.Vector2(w, h), 0.32, 0.55, 1.0);
+          fx.composer.addPass(fx.bloom);
+          fx.composer.addPass(new THREE.OutputPass());
+          fx.refrRT = new THREE.WebGLRenderTarget(2, 2, { type: THREE.HalfFloatType, depthTexture: new THREE.DepthTexture(2, 2) });
+          fx.refrRT.texture.minFilter = THREE.LinearFilter;
+          fx.refrRT.texture.magFilter = THREE.LinearFilter;
+          fx.refrRT.texture.generateMipmaps = false;
+          waterUniforms.tScene.value = fx.refrRT.texture;
+          waterUniforms.tDepth.value = fx.refrRT.depthTexture;
+          fx.ok = true;
+        } catch (e) { fx.ok = false; }
+      })();
+      function renderFrame(renderY) {
+        var q = QUALITY[qualityName];
+        var usePost = fx.ok && q.post;
+        var useRefr = fx.ok && q.refr > 0 && water && renderY > -3.0;
+        renderer.getDrawingBufferSize(_bufSize);
+        var w = Math.max(2, _bufSize.x), h = Math.max(2, _bufSize.y);
+        waterUniforms.uRes.value.set(w, h);
+        waterUniforms.uNearFar.value.set(camera.near, camera.far);
+        waterUniforms.uRefr.value = useRefr ? 1 : 0;
+        if (useRefr) {
+          var rw = Math.max(2, Math.round(w * q.refr)), rh = Math.max(2, Math.round(h * q.refr));
+          if (rw !== fx.rw || rh !== fx.rh) { fx.rw = rw; fx.rh = rh; fx.refrRT.setSize(rw, rh); }
+          var sv = sky.visible, pv = spray.visible;
+          water.visible = false; sky.visible = false; spray.visible = false;
+          renderer.setRenderTarget(fx.refrRT);
+          renderer.clear();
+          renderer.render(scene, camera);
+          renderer.setRenderTarget(null);
+          water.visible = true; sky.visible = sv; spray.visible = pv;
+        }
+        if (usePost) {
+          if (w !== fx.w || h !== fx.h) { fx.w = w; fx.h = h; fx.composer.setSize(w, h); }
+          fx.composer.render();
+        } else {
+          renderer.render(scene, camera);
+        }
+      }
+
       /* ================= main loop ================= */
       var simTime = 0;
       var lastNow = performance.now();
@@ -4284,7 +4471,17 @@
           updateGodRays();
           updateSpray(dt);
 
-          renderer.render(scene, camera);
+          try {
+            renderFrame(renderY);
+          } catch (fxErr) {
+            // a GPU that rejects the off-screen targets falls back to the
+            // direct path for good rather than failing every frame
+            if (!fx.ok) throw fxErr;
+            fx.ok = false;
+            waterUniforms.uRefr.value = 0;
+            renderer.setRenderTarget(null);
+            renderer.render(scene, camera);
+          }
         } catch (err) {
           showErr(err && err.message || String(err));
         }
