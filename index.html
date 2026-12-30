@@ -504,6 +504,23 @@
         };
       }
       function hash3(x, y, z) { var s = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return s - Math.floor(s); }
+      // smooth 3D value noise + fbm: rock shapes and rock colonisation
+      // patches use it so nothing follows a grid or a sine lattice
+      function vnoise3(x, y, z) {
+        var xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+        var xf = x - xi, yf = y - yi, zf = z - zi;
+        xf = xf * xf * (3 - 2 * xf); yf = yf * yf * (3 - 2 * yf); zf = zf * zf * (3 - 2 * zf);
+        var a = hash3(xi, yi, zi), b = hash3(xi + 1, yi, zi), c = hash3(xi, yi + 1, zi), d = hash3(xi + 1, yi + 1, zi);
+        var e = hash3(xi, yi, zi + 1), f = hash3(xi + 1, yi, zi + 1), g = hash3(xi, yi + 1, zi + 1), h = hash3(xi + 1, yi + 1, zi + 1);
+        var k0 = a + (b - a) * xf, k1 = c + (d - c) * xf, k2 = e + (f - e) * xf, k3 = g + (h - g) * xf;
+        var m0 = k0 + (k1 - k0) * yf, m1 = k2 + (k3 - k2) * yf;
+        return m0 + (m1 - m0) * zf;
+      }
+      function fbm3(x, y, z, oct) {
+        var s = 0, a = 0.5, fq = 1;
+        for (var o = 0; o < oct; o++) { s += a * vnoise3(x * fq, y * fq, z * fq); fq *= 2.07; a *= 0.5; }
+        return s;
+      }
       // texture atlas cells [col, row] on the 4x2 reef atlas (see makeReefAtlas)
       var TEXCELL = { speckle: [0, 0], brain: [1, 0], rock: [2, 0], grain: [3, 0], fan: [0, 1], plain: [1, 1], rings: [2, 1] };
       // One merged part: a base geometry placed by a TRS matrix, tinted one
@@ -532,6 +549,8 @@
         var _algA = new THREE.Color('#5f7346');
         var _algB = new THREE.Color('#7d6c42');
         var _encC = new THREE.Color('#b06a4f');
+        var _limeC = new THREE.Color('#9c957f');
+        var _pinkC = new THREE.Color('#a27488');
         parts.forEach(function (pt) {
           var g = pt.geo;
           if (g.index) {
@@ -569,12 +588,18 @@
               // sparse encrusting-sponge specks — no clean uniform face
               wn.fromBufferAttribute(n, i).applyMatrix3(nm).normalize();
               var upF = Math.max(0, wn.y);
-              var patch = hash3(Math.floor(v.x * 0.8) + 31, Math.floor(v.y * 0.8), Math.floor(v.z * 0.8));
-              var patch2 = hash3(Math.floor(v.x * 2.6) + 7, Math.floor(v.y * 2.6), Math.floor(v.z * 2.6));
-              cc.lerp(_algA, upF * (0.18 + 0.50 * patch) * 0.75);
-              cc.lerp(_algB, (0.25 + 0.45 * patch2) * 0.35);
-              if (patch2 > 0.86) cc.lerp(_encC, 0.38);
-              cc.multiplyScalar(0.82 + 0.30 * patch2);
+              var patch = vnoise3(v.x * 0.9 + 31, v.y * 0.9, v.z * 0.9);
+              var patch2 = fbm3(v.x * 2.9 + 7, v.y * 2.9, v.z * 2.9, 3) / 0.875;
+              var patch3 = vnoise3(v.x * 5.5 - 13, v.y * 5.5 + 4, v.z * 5.5);
+              // weathered reef limestone underneath: dead coral rock is
+              // pale grey-buff, not black basalt
+              cc.lerp(_limeC, 0.34 + 0.30 * patch);
+              cc.lerp(_algA, upF * sstep(0.35, 0.75, patch) * 0.70);
+              cc.lerp(_algB, sstep(0.40, 0.75, patch2) * 0.45);
+              // crustose coralline algae: pink-mauve crusts on the flanks
+              cc.lerp(_pinkC, sstep(0.58, 0.80, patch3) * (1 - upF * 0.6) * 0.70);
+              cc.lerp(_encC, sstep(0.80, 0.93, patch2) * 0.45);
+              cc.multiplyScalar(0.80 + 0.36 * patch2);
             }
             var aoD = v.y - aoBase;
             cc.multiplyScalar(0.58 + 0.42 * Math.max(0, Math.min(1, aoD / 0.55)));
@@ -643,8 +668,58 @@
         uUW:          { value: 0 },
         uDetailUltra: { value: 0 },
         uUWDeep:      { value: new THREE.Color('#073a5c') },
-        uUWLight:     { value: new THREE.Color('#7fd4de') }
+        uUWLight:     { value: new THREE.Color('#7fd4de') },
+        // sun shadow map over the reef (see renderShadow)
+        tShadow:      { value: null },
+        uShadowMat:   { value: new THREE.Matrix4() },
+        uShadowK:     { value: 0 },
+        uShadowTexel: { value: 1 / 2048 },
+        uShadowDir:   { value: new THREE.Vector3(0, 1, 0) }
       };
+      /* Sun shadows, shared by the sand, the reef / animal Lambert
+         injection and the sway shader. The reef is rendered from the
+         (refracted) sun direction into a depth texture; every receiver
+         looks its own world position up in it with a 3x3 soft kernel.
+         uShadowK is the strength (0 = off: 軽い tier, or above water). */
+      var SHADOW_GLSL = [
+        'uniform sampler2D tShadow;',
+        'uniform mat4 uShadowMat;',
+        'uniform float uShadowK;',
+        'uniform float uShadowTexel;',
+        'uniform vec3 uShadowDir;',
+        // 4x4 taps weighted as a bilinear-filtered 3x3 box: edges come out
+        // as a smooth ramp about three texels wide instead of stair-steps
+        'float sunShadow(vec3 wp, float bias){',
+        '  if (uShadowK < 0.01) return 1.0;',
+        '  vec3 c = (uShadowMat * vec4(wp, 1.0)).xyz;',
+        '  vec2 e = min(c.xy, 1.0 - c.xy);',
+        '  float edge = smoothstep(0.0, 0.07, min(e.x, e.y));',
+        '  if (edge <= 0.0 || c.z > 1.0) return 1.0;',
+        '  float z = c.z - bias;',
+        '  vec2 st = c.xy / uShadowTexel - 0.5;',
+        '  vec2 f = fract(st);',
+        '  vec2 base = (floor(st) + 0.5) * uShadowTexel;',
+        '  float sh = 0.0;',
+        '  for (int j = -1; j <= 2; j++) {',
+        '    float wy = j == -1 ? 1.0 - f.y : (j == 2 ? f.y : 1.0);',
+        '    for (int i = -1; i <= 2; i++) {',
+        '      float wx = i == -1 ? 1.0 - f.x : (i == 2 ? f.x : 1.0);',
+        '      sh += wx * wy * step(z, texture2D(tShadow, base + vec2(float(i), float(j)) * uShadowTexel).x);',
+        '    }',
+        '  }',
+        '  return mix(1.0, sh / 9.0, edge * uShadowK);',
+        '}',
+        // For solid static surfaces: bias grows as the surface turns
+        // edge-on to the light, and faces turned away from it count as
+        // shadowed outright — which also hides the depth-map acne that
+        // grazing faces would otherwise show.
+        'float sunShadowN(vec3 wp, vec3 n, float off, float bias){',
+        '  float ndl = dot(n, uShadowDir);',
+        '  float gr = 1.0 - clamp(ndl, 0.0, 1.0);',
+        '  float sh = sunShadow(wp + n * (off * (1.0 + 2.0 * gr)), bias * (1.0 + 4.0 * gr));',
+        '  return mix(1.0, sh * smoothstep(0.02, 0.32, ndl), uShadowK);',
+        '}'
+      ].join('\n');
       var UW_TEAL = new THREE.Color('#0c5a75');
       var UW_WHITE = new THREE.Color('#cfeef2');
 
@@ -717,6 +792,10 @@
           // depth gradient with a sun glow, blended by the dive amount
           '  vec3 uwCol = mix(uUWDeep, uUWLight, pow(clamp(d.y * 0.5 + 0.5, 0.0, 1.0), 1.5));',
           '  uwCol += uSunColor * pow(sd, 5.0) * 0.30 * uSunI;',
+          // far water and far seabed both fade to the fog colour, so the
+          // backdrop must meet them in it — otherwise a pale band shows
+          // between the two at the horizon
+          '  uwCol = mix(uFogColor, uwCol, smoothstep(0.03, 0.42, abs(d.y)));',
           '  col = mix(col, uwCol, uUW);',
           '  gl_FragColor = vec4(col, 1.0);',
           '  #include <tonemapping_fragment>',
@@ -1204,6 +1283,7 @@
           'varying vec3 vWp;',
           'varying vec3 vN;',
           NOISE_GLSL,
+          SHADOW_GLSL,
           'float caustic(vec2 p, float t){',
           // This caustic kernel only behaves in the domain it was written
           // for (p near -250, tiled by TAU): fed raw world coords (~0 at
@@ -1284,10 +1364,11 @@
           '  encCol = mix(encCol, vec3(0.075, 0.085, 0.038), smoothstep(0.55, 0.85, fbm(vWp.xz * 0.23 + 13.1)) * 0.55);',
           '  encCol *= 0.82 + encM2 * 0.36;',
           '  col = mix(col, encCol, clamp(reefF, 0.0, 1.0) * 0.94);',
-          '  col *= 0.35 + 0.65 * ndl;',
+          '  float shS = sunShadow(vWp + vec3(0.0, 0.04, 0.0), 0.00035);',
+          '  col *= (0.35 + 0.65 * ndl) * mix(0.50, 1.0, shS);',
           '  float ca = caustic(vWp.xz * 0.32, uTime) + caustic(vWp.xz * 0.83 + 11.7, uTime * 1.35) * 0.5;',
           '  float caFade = clamp(1.0 - depthF * 1.15, 0.0, 1.0);',
-          '  col += uSunColor * ca * caFade * 0.27 * (0.30 + 0.70 * clamp(uSunI * 0.5, 0.0, 1.0));',
+          '  col += uSunColor * ca * caFade * shS * 0.27 * (0.30 + 0.70 * clamp(uSunI * 0.5, 0.0, 1.0));',
           '  float dist = length(cameraPosition - vWp);',
           '  float fogF = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);',
           '  col = mix(col, uFogColor, clamp(fogF, 0.0, 1.0));',
@@ -1443,9 +1524,9 @@
         // colour, so it is painted mid-dark and heavily mottled with algae
         // greens and browns; no clean pale faces can survive the multiply
         cell(2, 0, function () {
-          ctx.fillStyle = '#8f8674'; ctx.fillRect(0, 0, 256, 256);
-          blotches(150, ['#5d6650', '#4c5546', '#6b5b43', '#59614a', '#47503e', '#77684f'], 10, 48, 0.36);
-          blotches(70, ['#3f4a3c', '#363e31', '#4a3f30'], 6, 22, 0.32);
+          ctx.fillStyle = '#aaa18c'; ctx.fillRect(0, 0, 256, 256);
+          blotches(150, ['#5d6650', '#4c5546', '#6b5b43', '#59614a', '#47503e', '#77684f'], 10, 48, 0.26);
+          blotches(70, ['#3f4a3c', '#363e31', '#4a3f30'], 6, 22, 0.22);
           blotches(46, ['#71835a', '#5d7350', '#86744e'], 4, 14, 0.30);
           dots(4600, ['#4a4a40', '#6e7a5c', '#3a3f35', '#8a7a5c', '#2f362c'], 0.5, 1.8, 0.12, 0.36);
           dots(650, ['#c96f4a', '#b565a7', '#d9a05a', '#a85f46'], 0.5, 1.5, 0.08, 0.22);
@@ -1533,6 +1614,11 @@
           shader.uniforms.uSunIL = shared.uSunI;
           shader.uniforms.uUWL = shared.uUW;
           shader.uniforms.uDetailUltraL = shared.uDetailUltra;
+          shader.uniforms.tShadow = shared.tShadow;
+          shader.uniforms.uShadowMat = shared.uShadowMat;
+          shader.uniforms.uShadowK = shared.uShadowK;
+          shader.uniforms.uShadowTexel = shared.uShadowTexel;
+          shader.uniforms.uShadowDir = shared.uShadowDir;
           shader.vertexShader = shader.vertexShader
             .replace('#include <common>', '#include <common>\nvarying vec3 vWpL;\nvarying float vNyL;\nvarying vec3 vNwL;')
             .replace('#include <project_vertex>', [
@@ -1561,12 +1647,21 @@
               'varying float vNyL;',
               'varying vec3 vNwL;',
               CAUSTIC_GLSL,
-              DETAIL_GLSL
+              DETAIL_GLSL,
+              SHADOW_GLSL
             ].join('\n'))
             .replace('#include <opaque_fragment>', [
+              // sun shadow: the static reef uses a tight bias so shadows
+              // start right at the contact; animated bodies (whose shadow
+              // casters are drawn un-bent) use a looser one so a swimming
+              // fish never shadows itself
+              (key === 'reefStatic'
+                ? 'float shL = sunShadowN(vWpL, normalize(vNwL), 0.05, 0.0005);'
+                : 'float shL = sunShadow(vWpL + normalize(vNwL) * 0.10, 0.0016);'),
+              'outgoingLight *= mix(0.62, 1.0, shL);',
               'float caDL = clamp(1.0 - (-vWpL.y) / 13.0, 0.10, 1.0);',
               'float caL = causticLife(vWpL.xz * 0.32, uTimeL) + causticLife(vWpL.xz * 0.83 + 11.7, uTimeL * 1.35) * 0.55;',
-              'outgoingLight += uSunColorL * (caL * clamp(vNyL, 0.0, 1.0) * caDL * 0.22 * uUWL * clamp(uSunIL * 0.55, 0.0, 1.15));',
+              'outgoingLight += uSunColorL * (caL * shL * clamp(vNyL, 0.0, 1.0) * caDL * 0.22 * uUWL * clamp(uSunIL * 0.55, 0.0, 1.15));',
               // multi-scale detail: close-ups keep grain and mottling
               // instead of flattening into a smooth wash
               'float detL = lifeDetail(vWpL);',
@@ -1582,7 +1677,9 @@
               'vec3 vDirW = normalize(cameraPosition - vWpL);',
               'float fresL = pow(1.0 - abs(dot(normalize(vNwL), vDirW)), 3.0);',
               'float spkL = smoothstep(0.70, 0.97, lifeNoise(vWpL.xz * 57.0 + vWpL.yy * 41.0));',
-              'outgoingLight += uSunColorL * (fresL * (0.08 + spkL * 0.38)) * uUWL * clamp(uSunIL * 0.6, 0.0, 1.2);',
+              // (the scale sparkle is for skin only: on rock and coral the
+              // projected noise smears into bright scratch marks)
+              'outgoingLight += uSunColorL * (fresL * (0.08 + spkL * ' + (key === 'reefStatic' ? '0.0' : '0.38') + ')) * uUWL * clamp(uSunIL * 0.6, 0.0, 1.2);',
               'float distL = length(vWpL - cameraPosition);',
               'float absL = (1.0 - exp(-distL * 0.013)) * uUWL * 0.55;',
               'outgoingLight = mix(outgoingLight, outgoingLight * vec3(0.52, 0.86, 0.98), absL);',
@@ -1666,6 +1763,17 @@
         if (ny > 0.30 && nz > 0.15) c.set('#e9f2f2');
         else if (ny > 0.05) c.lerp(_fc1.set('#46545e'), 0.45);
       }
+      // fish eye: black pupil facing straight out of the flank, a pale
+      // gold-silver iris ring around it, and a wet glint — a fish with a
+      // plain dark bead for an eye reads as a toy
+      function fishEyePaint(p, c) {
+        var rl = Math.hypot(p.x, p.y, p.z) || 1;
+        var nx = Math.abs(p.x) / rl, ny = p.y / rl, nz = p.z / rl;
+        if (nx > 0.80) c.set('#0b0c0f');
+        else if (nx > 0.42) c.set('#d6cb9c');
+        else c.set('#7f7a63');
+        if (nx > 0.62 && ny > 0.22 && nz > 0.05) c.set('#f6fafa');
+      }
       var swayMat = new THREE.ShaderMaterial({
         uniforms: Object.assign({}, shared, { uMap: { value: reefAtlasTex } }),
         side: THREE.DoubleSide,
@@ -1677,7 +1785,9 @@
           'varying vec3 vN;',
           'varying vec3 vWp;',
           'varying vec2 vUvL;',
+          'varying float vSw;',
           'void main(){',
+          '  vSw = aSway;',
           '  vTint = aTint;',
           '  vUvL = uv;',
           '  vec3 pos = position;',
@@ -1707,14 +1817,19 @@
           'varying vec3 vN;',
           'varying vec3 vWp;',
           'varying vec2 vUvL;',
+          'varying float vSw;',
           CAUSTIC_GLSL,
           DETAIL_GLSL,
+          SHADOW_GLSL,
           'void main(){',
           '  vec3 N = normalize(vN);',
           '  if (!gl_FrontFacing) N = -N;',
           '  float ndl = max(dot(N, uSunDir), 0.0);',
           '  vec3 texL = texture2D(uMap, vUvL).rgb;',
-          '  vec3 col = vTint * texL * (0.40 + 0.60 * ndl) * (0.55 + 0.45 * clamp(uSunI * 0.55, 0.0, 1.2));',
+          // swaying tips move away from where their (static) shadow caster
+          // was drawn, so the shadow term fades out with the sway weight
+          '  float shW = mix(sunShadow(vWp + vec3(0.0, 0.05, 0.0), 0.0012), 1.0, clamp(vSw * 2.5, 0.0, 1.0));',
+          '  vec3 col = vTint * texL * (0.40 + 0.60 * ndl) * (0.55 + 0.45 * clamp(uSunI * 0.55, 0.0, 1.2)) * mix(0.56, 1.0, shW);',
           '  float detS = lifeDetail(vWp);',
           '  if (uDetailUltra > 0.5) detS = detS * 0.78 + lifeNoise(vWp.xz * 97.0 - vWp.yy * 71.0) * 0.14 + lifeNoise(vWp.xy * 211.0 + vWp.zz * 173.0) * 0.08;',
           '  col *= 0.86 + detS * (uDetailUltra > 0.5 ? 0.38 : 0.30);',
@@ -1992,9 +2107,10 @@
         parts.push(makePart(pectGeo, -0.155 * bs[0], -0.055, 0.15 * bs[2], 0.25, -0.35, 0.75, 0.155, 0.032, 0.072, sp.fin, 0, { tex: 'plain', paint: sp.finPaint }));
         // eyes on both sides of the head: plump spheres sitting proud of
         // the flank, painted with a wet top-front glint (see eyePaint)
-        var eyeGeo = new THREE.SphereGeometry(0.031, segFor(7, 6, 5), segFor(5, 4, 4));
-        parts.push(makePart(eyeGeo, 0.121 * bs[0], 0.035, 0.385 * bs[2], 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: eyePaint }));
-        parts.push(makePart(eyeGeo, -0.121 * bs[0], 0.035, 0.385 * bs[2], 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: eyePaint }));
+        var eyeGeo = new THREE.SphereGeometry(0.031, segFor(10, 8, 6), segFor(8, 6, 5));
+        eyeGeo.rotateZ(Math.PI / 2); // poles point out of the flanks: clean round pupil
+        parts.push(makePart(eyeGeo, 0.121 * bs[0], 0.035, 0.385 * bs[2], 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: fishEyePaint }));
+        parts.push(makePart(eyeGeo, -0.121 * bs[0], 0.035, 0.385 * bs[2], 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: fishEyePaint }));
         // parrotfish: a pale fused-beak hint at the mouth
         if (sp.beak) {
           var beakGeo = new THREE.SphereGeometry(1, segFor(8, 7, 5), segFor(6, 5, 4));
@@ -2112,48 +2228,40 @@
         /* base geometries — segment counts scale with the quality tier so
            silhouettes stay curved; displaced forms get seam-welded smooth
            normals (smoothNormals) instead of faceted flat shading */
-        function makeRockGeo(seed) {
-          // displaced high-segment sphere: an organic boulder, not a chunky
-          // low-poly icosahedron; three seeded variants break up repetition
-          var g = new THREE.SphereGeometry(1, segFor(13, 10, 8), segFor(10, 8, 6));
+        // Boulder: a sphere pushed in and out by 3D fbm (broad lumps) plus
+        // a ridged octave (cracks and ledges). The underside is eased
+        // flatter with a smooth falloff — no crease — so a rock placed at
+        // any rotation never shows a knife edge.
+        function shapeRock(g, seed, lump, ridge) {
           var p = g.attributes.position;
           var v = new THREE.Vector3();
           for (var i = 0; i < p.count; i++) {
             v.fromBufferAttribute(p, i);
-            var d = 1
-              + 0.14 * Math.sin(v.x * 3.1 + seed) * Math.sin(v.y * 2.6 + seed * 1.7)
-              + 0.10 * Math.sin(v.z * 4.3 + seed * 2.3) * Math.sin(v.x * 3.7 + seed * 0.6)
-              + 0.05 * Math.sin(v.y * 7.9 + seed * 3.1) * Math.sin(v.z * 6.7 + seed)
-              + 0.028 * Math.sin(v.x * 13.7 + seed * 4.9) * Math.sin(v.z * 12.3 + seed * 2.1)
-              + 0.014 * Math.sin(v.y * 21.0 + seed * 6.3) * Math.sin(v.x * 18.0 + seed);
+            var n1 = fbm3(v.x * 1.25 + seed, v.y * 1.25 + seed * 1.7, v.z * 1.25 - seed, 4);
+            var rg = 1 - Math.abs(2 * fbm3(v.x * 2.3 - seed * 2.1, v.y * 2.3 + 5.2, v.z * 2.3 + seed, 3) / 0.875 - 1);
+            var d = 1 - lump * 0.5 + lump * n1 * 1.05 + ridge * rg * rg;
             v.multiplyScalar(d);
-            if (v.y < -0.35) v.y = -0.35 + (v.y + 0.35) * 0.55; // flatter base
+            if (v.y < 0) v.y *= 1 - 0.42 * sstep(0, -0.7, v.y);
             p.setXYZ(i, v.x, v.y, v.z);
           }
           smoothNormals(g);
           return g;
+        }
+        function makeRockGeo(seed) {
+          return shapeRock(new THREE.SphereGeometry(1, segFor(20, 14, 10), segFor(14, 10, 8)), seed, 0.62, 0.16);
         }
         var rockGeos = [makeRockGeo(1.7), makeRockGeo(4.3), makeRockGeo(8.9)];
         // Low-segment variants for the hundreds of reef-crust / rubble rocks:
         // same organic displacement, far fewer vertices.
         function makeRockGeoLow(seed) {
-          var g = new THREE.SphereGeometry(1, segFor(10, 8, 7), segFor(8, 6, 5));
-          var p = g.attributes.position;
-          var v = new THREE.Vector3();
-          for (var i = 0; i < p.count; i++) {
-            v.fromBufferAttribute(p, i);
-            var d = 1
-              + 0.16 * Math.sin(v.x * 3.4 + seed) * Math.sin(v.y * 2.9 + seed * 1.7)
-              + 0.10 * Math.sin(v.z * 4.1 + seed * 2.3) * Math.sin(v.x * 3.7 + seed * 0.6)
-              + 0.03 * Math.sin(v.x * 12.9 + seed * 4.9) * Math.sin(v.z * 11.7 + seed * 2.1);
-            v.multiplyScalar(d);
-            if (v.y < -0.30) v.y = -0.30 + (v.y + 0.30) * 0.5;
-            p.setXYZ(i, v.x, v.y, v.z);
-          }
-          smoothNormals(g);
-          return g;
+          return shapeRock(new THREE.SphereGeometry(1, segFor(11, 9, 7), segFor(8, 6, 5)), seed, 0.58, 0.12);
         }
         var rockLowGeos = [makeRockGeoLow(2.9), makeRockGeoLow(6.1), makeRockGeoLow(11.3)];
+        // metre-scale crust and wall boulders: enough segments that their
+        // outline stays a curve, not a hexagon
+        var rockMidGeos = [3.7, 7.7, 12.9].map(function (sd) {
+          return shapeRock(new THREE.SphereGeometry(1, segFor(15, 11, 8), segFor(11, 8, 6)), sd, 0.58, 0.13);
+        });
         // Flattened low dome for encrusting coral patches that fill gaps
         // between colonies so reef zones read as continuous coral cover.
         var encrustGeo = new THREE.SphereGeometry(1, segFor(11, 9, 7), segFor(8, 6, 5));
@@ -2411,7 +2519,7 @@
           var nRock = 1 + Math.floor(rnd() * 1.6);
           for (var i = 0; i < nRock; i++) {
             var rx = c.x + rr(-1.6, 1.6), rz = c.z + rr(-1.6, 1.6);
-            staticParts.push(makePart(pick(rockGeos), rx, seabedY(rx, rz) + 0.1, rz, rnd() * 3, rnd() * 3, rnd() * 3,
+            staticParts.push(makePart(pick(rockGeos), rx, seabedY(rx, rz) + 0.1, rz, rr(-0.22, 0.22), rnd() * 6.28, rr(-0.22, 0.22),
               rr(0.5, 1.9), rr(0.35, 1.1), rr(0.5, 1.9), jit(pick(['#5a4632', '#4c3d2c', '#66503a', '#57462f'])), 0, { tex: 'rock', grain: 0.10 }));
           }
           var type = rnd();
@@ -2446,7 +2554,7 @@
             var fy = seabedY(fx, fz);
             var ft = rnd();
             if (ft < 0.38) {
-              staticParts.push(makePart(pick(rockLowGeos), fx, fy + 0.02, fz, rnd() * 3, rnd() * 3, rnd() * 3,
+              staticParts.push(makePart(pick(rockLowGeos), fx, fy + 0.02, fz, rr(-0.22, 0.22), rnd() * 6.28, rr(-0.22, 0.22),
                 rr(0.25, 0.7), rr(0.15, 0.4), rr(0.25, 0.7), jit(pick(['#574c3c', '#665842', '#4a4238'])), 0, { tex: 'rock', grain: 0.14 }));
             } else if (ft < 0.70) {
               staticParts.push(makePart(encrustGeo, fx, fy + 0.03, fz, 0, rnd() * 3, 0,
@@ -2486,7 +2594,7 @@
           var ca2 = rnd() * Math.PI * 2, cr2 = Math.sqrt(rnd());
           var crx = REEF_C.x + Math.cos(ca2) * cr2 * 64, crz = (REEF_C.z - 2) + Math.sin(ca2) * cr2 * 46;
           if (chanD(crx, crz) < 0.7 && rnd() < 0.75) continue;
-          staticParts.push(makePart(pick(rockLowGeos), crx, seabedY(crx, crz) - 0.06, crz, rnd() * 3, rnd() * 3, rnd() * 3,
+          staticParts.push(makePart(pick(rockMidGeos), crx, seabedY(crx, crz) - 0.06, crz, rr(-0.22, 0.22), rnd() * 6.28, rr(-0.22, 0.22),
             rr(1.1, 3.0), rr(0.28, 0.55), rr(1.1, 3.0), jit(pick(['#6e4f33', '#7a5a3c', '#5f4630', '#86644a', '#75543a'])), 0, { tex: 'rock', grain: 0.12 }));
         }
         /* Dense small life filling every gap on the reef: coral rubble,
@@ -2500,7 +2608,7 @@
           var fay = seabedY(fax, faz);
           var ft2 = rnd();
           if (ft2 < 0.30) {
-            staticParts.push(makePart(pick(rockLowGeos), fax, fay + 0.02, faz, rnd() * 3, rnd() * 3, rnd() * 3,
+            staticParts.push(makePart(pick(rockLowGeos), fax, fay + 0.02, faz, rr(-0.22, 0.22), rnd() * 6.28, rr(-0.22, 0.22),
               rr(0.15, 0.45), rr(0.10, 0.28), rr(0.15, 0.45), jit(pick(['#7d6a4e', '#6b5840', '#87755a', '#75603f'])), 0, { tex: 'rock', grain: 0.20 }));
           } else if (ft2 < 0.55) {
             staticParts.push(makePart(encrustGeo, fax, fay + 0.03, faz, 0, rnd() * 3, 0,
@@ -2524,7 +2632,7 @@
         REEF_BOMMIES.forEach(function (bm) {
           var bx2 = bm[0], bz2 = bm[1];
           var topY = seabedY(bx2, bz2);
-          staticParts.push(makePart(pick(rockGeos), bx2, topY - 0.7, bz2, rnd() * 3, rnd() * 3, 0,
+          staticParts.push(makePart(pick(rockGeos), bx2, topY - 0.7, bz2, rr(-0.18, 0.18), rnd() * 6.28, 0,
             rr(2.2, 3.2), rr(1.0, 1.5), rr(2.2, 3.2), jit(pick(['#453d33', '#3a352c'])), 0, { tex: 'rock', grain: 0.10 }));
           staghorn(staticParts, bx2 + rr(-0.8, 0.8), topY + 0.10, bz2 + rr(-0.8, 0.8),
             jit(pick(['#e8873a', '#f2c14e', '#d96fb0'])), rr(0.9, 1.3));
@@ -2566,7 +2674,7 @@
             var uz2 = (REEF_C.z - 2) + Math.sin(ua) * urad * 42;
             if (chanD(ux2, uz2) < 0.8 && rnd() < 0.8) continue;
             var uy2 = seabedY(ux2, uz2);
-            staticParts.push(makePart(pick(rockGeos), ux2, uy2 - 0.5, uz2, rnd() * 3, rnd() * 3, 0,
+            staticParts.push(makePart(pick(rockGeos), ux2, uy2 - 0.5, uz2, rr(-0.18, 0.18), rnd() * 6.28, 0,
               rr(2.0, 3.0), rr(0.9, 1.4), rr(2.0, 3.0), jit(pick(['#453d33', '#3a352c', '#57462f'])), 0, { tex: 'rock', grain: 0.10 }));
             var ut = rnd();
             if (ut < 0.45) {
@@ -2586,12 +2694,12 @@
         /* big base rocks at the reef heart */
         for (var bi = 0; bi < 4; bi++) {
           var bx = REEF_C.x + rr(-6, 6), bz = REEF_C.z + rr(-5, 5);
-          staticParts.push(makePart(pick(rockGeos), bx, seabedY(bx, bz) + 0.2, bz, rnd() * 3, rnd() * 3, 0, rr(2.4, 4.0), rr(1.2, 2.0), rr(2.4, 4.0), jit(pick(['#453d33', '#3a352c'])), 0, { tex: 'rock', grain: 0.10 }));
+          staticParts.push(makePart(pick(rockGeos), bx, seabedY(bx, bz) + 0.2, bz, rr(-0.18, 0.18), rnd() * 6.28, 0, rr(2.4, 4.0), rr(1.2, 2.0), rr(2.4, 4.0), jit(pick(['#453d33', '#3a352c'])), 0, { tex: 'rock', grain: 0.10 }));
         }
         /* scattered lone rocks, starfish and shells on the sand */
         for (var li = 0; li < Math.round(30 * density) + 6; li++) {
           var lx = REEF_C.x + rr(-75, 85), lz = REEF_C.z + rr(-65, 65);
-          staticParts.push(makePart(pick(rockGeos), lx, seabedY(lx, lz) + 0.05, lz, rnd() * 3, rnd() * 3, rnd() * 3, rr(0.3, 1.1), rr(0.2, 0.6), rr(0.3, 1.1), jit(pick(['#4a4238', '#3e3a30', '#554a3a'])), 0, { tex: 'rock', grain: 0.10 }));
+          staticParts.push(makePart(pick(rockGeos), lx, seabedY(lx, lz) + 0.05, lz, rr(-0.22, 0.22), rnd() * 6.28, rr(-0.22, 0.22), rr(0.3, 1.1), rr(0.2, 0.6), rr(0.3, 1.1), jit(pick(['#4a4238', '#3e3a30', '#554a3a'])), 0, { tex: 'rock', grain: 0.10 }));
         }
         /* small physical detail scattered over the sandy channels and
            sand aprons: pebbles, shell bits and coral rubble chunks, so
@@ -2604,7 +2712,7 @@
           var scy = seabedY(scx, scz);
           var sct = rnd();
           if (sct < 0.45) {
-            staticParts.push(makePart(pick(rockLowGeos), scx, scy + 0.01, scz, rnd() * 3, rnd() * 3, rnd() * 3,
+            staticParts.push(makePart(pick(rockLowGeos), scx, scy + 0.01, scz, rr(-0.22, 0.22), rnd() * 6.28, rr(-0.22, 0.22),
               rr(0.06, 0.22), rr(0.04, 0.12), rr(0.06, 0.22), jit(pick(['#8a7a5f', '#75664e', '#9a8a6c'])), 0, { tex: 'rock', grain: 0.22 }));
           } else if (sct < 0.75) {
             staticParts.push(makePart(shellGeo, scx, scy + 0.01, scz, rr(-0.4, 0.4), rnd() * 3, rr(-0.4, 0.4),
@@ -2841,7 +2949,7 @@
             swayParts.push(makePart(fanGeo, wax, way + rr(0.15, 0.6), waz, rr(-0.7, -0.25), rnd() * Math.PI, rr(-0.25, 0.25),
               rr(0.7, 1.4), rr(0.9, 1.7), 1, jit(pick(['#8e5ea2', '#b565a7', '#c96f4a', '#7a6a9d'])), 0.30, { tex: 'fan', grain: 0.06, paint: fanPaint }));
           } else if (wat < 0.72) {
-            staticParts.push(makePart(pick(rockLowGeos), wax, way + 0.02, waz, rnd() * 3, rnd() * 3, rnd() * 3,
+            staticParts.push(makePart(pick(rockMidGeos), wax, way + 0.02, waz, rr(-0.22, 0.22), rnd() * 6.28, rr(-0.22, 0.22),
               rr(0.8, 2.2), rr(0.3, 0.7), rr(0.8, 2.2), jit(pick(['#37332b', '#2f332a', '#3d3830'])), 0, { tex: 'rock', grain: 0.12 }));
           } else {
             staticParts.push(makePart(encrustGeo, wax, way + 0.04, waz, 0, rnd() * 3, 0,
@@ -2957,36 +3065,153 @@
         ];
         makeSchool(makeFishGeo('lion'), 2 * rareMul, lionCenters, { cyA: 0.15, cyB: 0.45, rScale: 0.08, speed: 0.05, size: 0.50, wig: 1.5 });
 
-        /* ---- sea turtle ---- */
+        /* ---- green sea turtle (~1.2m shell) ----
+           Modelled from its real parts rather than blobs: a teardrop
+           carapace (domed above, flat plastron below) painted with the
+           actual scute layout — 5 vertebral plates down the spine, 4
+           costal plates each side, a ring of marginals — each plate
+           carrying the radiating olive/brown streaks of a green turtle;
+           a scaled head with a blunt beak and eyes on a short neck; long
+           swept-back front flippers and short rear paddles, all covered
+           in dark plates with pale seams. */
         turtleGroup = new THREE.Group();
+        var _tc = new THREE.Color();
+        function shellW(w) { return 1 - 0.30 * sstep(0.1, -1.0, w) - 0.08 * sstep(0.55, 1.0, w); }
+        var shellGeo = new THREE.SphereGeometry(1, segFor(48, 30, 20), segFor(34, 22, 14));
+        (function () {
+          var p = shellGeo.attributes.position;
+          for (var i = 0; i < p.count; i++) {
+            var ux = p.getX(i), uy = p.getY(i), uz = p.getZ(i);
+            var y = uy >= 0 ? Math.pow(uy, 0.82) * 0.205 : uy * 0.075;
+            // faint keel down the spine and a slightly flared rim
+            y += uy > 0 ? 0.012 * Math.exp(-(ux * ux) / 0.02) * (1 - uz * uz) : 0;
+            p.setXYZ(i, ux * 0.50 * shellW(uz), y, uz * 0.62);
+          }
+          smoothNormals(shellGeo);
+        })();
+        function scutePaint(p, c) {
+          var w = p.z / 0.62;
+          var u = p.x / (0.50 * shellW(w));
+          var r = Math.min(1, Math.hypot(u, w));
+          if (p.y < 0.004) {
+            // plastron: pale yellow plates with faint seams, browning at the rim
+            c.set('#d9cd9a');
+            var pk = (w + 1) * 3.0;
+            if (Math.abs(pk - Math.round(pk)) < 0.05 || Math.abs(u) < 0.03) c.multiplyScalar(0.80);
+            c.lerp(_tc.set('#6b5c3c'), sstep(0.80, 1.0, r) * 0.8);
+            return;
+          }
+          var seam = 0, cu = 0, cw = 0, id = 0;
+          var au = Math.abs(u);
+          if (r > 0.83) {
+            // marginal scutes around the rim
+            var mk = (Math.atan2(u, w) / 6.2832 + 0.5) * 26;
+            var mf = mk - Math.floor(mk);
+            id = Math.floor(mk) + 40;
+            seam = Math.max(sstep(0.40, 0.48, Math.abs(mf - 0.5)), sstep(0.035, 0.0, r - 0.83));
+            var ma = (Math.floor(mk) + 0.5) / 26 * 6.2832 - 3.1416;
+            cu = Math.sin(ma) * 0.92; cw = Math.cos(ma) * 0.92;
+          } else {
+            var vk = (w + 0.83) / 1.66 * 5;
+            var vf = vk - Math.floor(vk);
+            // vertebral plates are hexagons: widest at their middle
+            var vw = 0.17 + 0.09 * (1 - Math.abs(2 * vf - 1));
+            if (au < vw) {
+              id = Math.floor(vk);
+              seam = Math.max(sstep(0.44, 0.49, Math.abs(vf - 0.5)), sstep(0.03, 0.0, vw - au));
+              cu = 0; cw = (Math.floor(vk) + 0.5) / 5 * 1.66 - 0.83;
+            } else {
+              var ck = (w + 0.83) / 1.66 * 4 + 0.0;
+              var cf = ck - Math.floor(ck);
+              id = Math.floor(ck) + 10 + (u > 0 ? 5 : 0);
+              seam = Math.max(sstep(0.445, 0.49, Math.abs(cf - 0.5)), sstep(0.03, 0.0, au - vw));
+              cu = (u > 0 ? 1 : -1) * 0.52; cw = (Math.floor(ck) + 0.5) / 4 * 1.66 - 0.83;
+            }
+          }
+          // radiating streaks from each plate's growth centre
+          var ang = Math.atan2(u - cu, w - cw);
+          var dc = Math.hypot(u - cu, w - cw);
+          var hsh = hash3(id * 3.7, 1.3, 9.1);
+          var streak = 0.5 + 0.5 * Math.sin(ang * (13 + Math.floor(hsh * 6)) + hsh * 40 + Math.sin(dc * 30) * 0.8);
+          streak *= sstep(0.02, 0.12, dc);
+          c.set('#4a4029');
+          c.lerp(_tc.set('#a38b52'), streak * (0.55 + 0.35 * hsh));
+          c.lerp(_tc.set('#2c2619'), (1 - streak) * 0.35 * hash3(id, 4.4, 2.2));
+          c.offsetHSL(0.012 * (hsh - 0.5), 0, 0.05 * (hsh - 0.5));
+          c.lerp(_tc.set('#1f1b12'), seam * 0.80);
+        }
+        // skin scales: dark plates in a brick pattern with pale seams
+        function scalePaint(fu, fv, plate, seamHex, belly) {
+          return function (p, c) {
+            if (belly && p.y < belly) { c.set('#d5ca9b'); return; }
+            var gv = p.z * fv;
+            var gu = (p.x + p.y * 0.6) * fu + 0.5 * Math.floor(gv);
+            var a = Math.abs(gu - Math.floor(gu) - 0.5), b = Math.abs(gv - Math.floor(gv) - 0.5);
+            var hsh = hash3(Math.floor(gu), Math.floor(gv), 3.3);
+            c.set(plate);
+            c.offsetHSL(0, 0, 0.06 * (hsh - 0.5));
+            c.lerp(_tc.set(seamHex), sstep(0.34, 0.47, Math.max(a, b)) * 0.9);
+          };
+        }
         var tParts = [];
-        tParts.push(makePart(blobGeo, 0, 0, 0, 0, 0, 0, 0.62, 0.30, 0.80, '#5f7f46', 0, { tex: 'speckle', grain: 0.14, paint: function (p, c) { if (p.y < -0.05) c.lerp(_fc1.set('#8aa873'), 0.35); } }));
-        tParts.push(makePart(domeGeo, 0, 0.09, -0.02, 0, 0, 0, 0.52, 0.22, 0.68, '#75975a', 0, { tex: 'speckle', grain: 0.13, paint: function (p, c) {
-          // mottled scute plates: per-plate tint steps with darker seams
-          var plate = hash3(Math.round(p.x * 3.2), Math.round(p.z * 2.6), 7.7);
-          c.offsetHSL(0.01 * (plate - 0.5), 0.05 * (plate - 0.5), 0.09 * (plate - 0.5));
-          var fx = Math.abs(((p.x * 3.2) % 1 + 1) % 1 - 0.5);
-          var fz = Math.abs(((p.z * 2.6) % 1 + 1) % 1 - 0.5);
-          if (Math.min(fx, fz) > 0.44) c.multiplyScalar(0.82);
+        tParts.push(makePart(shellGeo, 0, 0, 0, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', grain: 0.05, paint: scutePaint }));
+        var tHeadGeo = new THREE.SphereGeometry(1, segFor(22, 16, 12), segFor(16, 12, 9));
+        (function () {
+          var p = tHeadGeo.attributes.position;
+          for (var i = 0; i < p.count; i++) {
+            var hz = p.getZ(i);
+            // blunt snout narrowing into the beak, flat crown
+            var tap = 1 - 0.38 * sstep(0.25, 1.0, hz);
+            p.setX(i, p.getX(i) * tap);
+            p.setY(i, p.getY(i) * tap * (p.getY(i) > 0 ? 0.92 : 1.0));
+          }
+          smoothNormals(tHeadGeo);
+        })();
+        var headPaint = scalePaint(2.6, 3.4, '#4d4330', '#cbbf8e', -0.45);
+        tParts.push(makePart(blobGeo, 0, -0.012, 0.615, 0, 0, 0, 0.078, 0.066, 0.135, '#ffffff', 0, { tex: 'plain', grain: 0.06, paint: scalePaint(3.0, 4.0, '#7d7455', '#c9bd8e', -0.25) }));
+        tParts.push(makePart(tHeadGeo, 0, 0.004, 0.745, 0, 0, 0, 0.083, 0.074, 0.125, '#ffffff', 0, { tex: 'plain', grain: 0.05, paint: function (p, c) {
+          headPaint(p, c);
+          if (p.z > 0.80) c.lerp(_tc.set('#b9ab7c'), 0.7);          // horny beak
         } }));
-        tParts.push(makePart(blobGeo, 0, -0.02, 0.88, 0, 0, 0, 0.15, 0.13, 0.17, '#7a9a63', 0, { tex: 'speckle', grain: 0.22 }));
+        var tEyeGeo = new THREE.SphereGeometry(0.0155, segFor(9, 8, 6), segFor(7, 6, 5));
+        tParts.push(makePart(tEyeGeo, 0.062, 0.022, 0.790, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: eyePaint }));
+        tParts.push(makePart(tEyeGeo, -0.062, 0.022, 0.790, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: eyePaint }));
+        var tTailGeo = new THREE.ConeGeometry(0.034, 0.17, segFor(9, 7, 5));
+        tTailGeo.rotateX(-Math.PI / 2);
+        tParts.push(makePart(tTailGeo, 0, -0.012, -0.665, 0, 0, 0, 1, 0.7, 1, '#6d6549', 0, { tex: 'plain', grain: 0.08 }));
         var tBody = new THREE.Mesh(mergeParts(tParts), fishMat);
         turtleGroup.add(tBody);
-        var paddleGeo = new THREE.SphereGeometry(1, segFor(12, 10, 7), segFor(8, 6, 5));
-        (function () {
-          // flipper paddle: narrows toward the outer tip instead of a plain oval
-          var p = paddleGeo.attributes.position;
+        // flipper: a flattened blade from root (origin) out along +X,
+        // chord tapering to the tip and swept back toward the tail
+        function makeFlipperGeo(len, chord, sweep, thick) {
+          var g = new THREE.SphereGeometry(1, segFor(26, 18, 12), segFor(12, 9, 7));
+          var p = g.attributes.position;
           for (var i = 0; i < p.count; i++) {
-            p.setZ(i, p.getZ(i) * (1 - 0.34 * Math.max(0, p.getX(i))));
+            var t = (p.getX(i) + 1) * 0.5;
+            var ch = chord * (0.55 + 0.45 * Math.sin(Math.min(1, t * 1.6) * 1.5708)) * (1 - 0.62 * Math.pow(t, 1.6));
+            p.setXYZ(i, t * len, p.getY(i) * thick * (1 - 0.55 * t) - 0.03 * t * t * len, p.getZ(i) * ch + 0.10 * chord - sweep * t * t * len);
           }
-          smoothNormals(paddleGeo);
-        })();
-        var flipGeoParts = [makePart(paddleGeo, 0.30, 0, 0, 0, 0, -0.10, 0.52, 0.085, 0.25, '#7a9a63', 0, { tex: 'speckle', grain: 0.18 })];
-        var flipGeo = mergeParts(flipGeoParts);
-        [[0.48, 0.42, 0], [-0.48, 0.42, Math.PI], [0.44, -0.48, 0], [-0.44, -0.48, Math.PI]].forEach(function (fp, idx) {
-          var fmesh = new THREE.Mesh(flipGeo, fishMat);
-          fmesh.position.set(fp[0], -0.02, fp[1]);
-          fmesh.rotation.y = fp[2];
+          return smoothNormals(g);
+        }
+        function mirrorGeoX(g) {
+          var m = g.clone();
+          m.scale(-1, 1, 1);
+          var ix = m.index.array;
+          for (var i = 0; i < ix.length; i += 3) { var tmp = ix[i + 1]; ix[i + 1] = ix[i + 2]; ix[i + 2] = tmp; }
+          return smoothNormals(m);
+        }
+        var flipPaint = scalePaint(19, 24, '#463d2b', '#c4b888', -0.004);
+        var frontGeoR = makeFlipperGeo(0.66, 0.135, 0.42, 0.020);
+        var rearGeoR = makeFlipperGeo(0.27, 0.105, 0.20, 0.016);
+        function flipMesh(geo) {
+          return new THREE.Mesh(mergeParts([makePart(geo, 0, 0, 0, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', grain: 0.05, paint: flipPaint })]), fishMat);
+        }
+        var fGeoR = flipMesh(frontGeoR).geometry, fGeoL = flipMesh(mirrorGeoX(frontGeoR)).geometry;
+        var rGeoR = flipMesh(rearGeoR).geometry, rGeoL = flipMesh(mirrorGeoX(rearGeoR)).geometry;
+        [[fGeoR, 0.36, 0.36, 0], [fGeoL, -0.36, 0.36, 0], [rGeoR, 0.27, -0.43, 1.05], [rGeoL, -0.27, -0.43, -1.05]].forEach(function (fp, idx) {
+          var fmesh = new THREE.Mesh(fp[0], fishMat);
+          fmesh.position.set(fp[1], 0.0, fp[2]);
+          fmesh.rotation.y = fp[3];
           turtleGroup.add(fmesh);
           if (idx < 2) turtleFlippers.push(fmesh);
         });
@@ -3004,51 +3229,81 @@
            the camera — pure distant-silhouette thrill. ---- */
         function sharkPaint(p, c) {
           var h = fishH(p);
-          c.set('#79858f');
-          c.lerp(_fc1.set('#5d6a75'), sstep(0.2, 1.0, h) * 0.6);
-          c.lerp(_fc1.set('#e9edee'), sstep(-0.15, -0.95, h));
+          c.set('#7f8079');                                           // grey-brown flank
+          c.lerp(_fc1.set('#5a5c57'), sstep(0.25, 1.0, h) * 0.7);     // darker back
+          // sharp countershading line low on the flank, then a white belly
+          c.lerp(_fc1.set('#eef0ea'), sstep(-0.08, -0.30, h));
+          // five gill slits ahead of the pectoral fins
+          if (p.z > 0.66 && p.z < 0.95 && Math.abs(h) < 0.52 && Math.abs(p.x) > 0.05) {
+            var gk = (p.z - 0.66) / 0.058;
+            if (gk - Math.floor(gk) < 0.30) c.multiplyScalar(0.52);
+          }
+          if (p.z > 1.50) c.lerp(_fc1.set('#6a6c66'), 0.4);           // snout tip
         }
         function sharkFinPaint(p, c) {
-          c.set('#79858f');
-          if (p.y > 0.17) c.set('#14161a'); // black fin tips
+          c.set('#74766f');
+          // the blacktip's namesake: ink-black tips with a pale band below
+          if (p.y > 0.30) c.set('#121316');
+          else if (p.y > 0.25) c.set('#c9cbc3');
         }
         function sharkTailPaint(p, c) {
-          c.set('#79858f');
-          if (p.y > 0.26) c.set('#14161a');
+          c.set('#74766f');
+          if (p.y > 0.60 || p.y < -0.25) c.set('#121316');
+          if (Math.abs(p.y) < 0.05 && p.z > -0.1) c.set('#7f8079');
         }
         (function buildShark() {
           var parts = [];
+          // long fusiform hull (~5.8:1), fullest a third back from the nose
           var prof = [
-            [0.02, -1.30], [0.10, -1.18], [0.20, -0.95], [0.30, -0.60],
-            [0.36, -0.20], [0.37, 0.15], [0.32, 0.55], [0.22, 0.90],
-            [0.10, 1.15], [0.015, 1.30]
+            [0.012, -1.60], [0.050, -1.50], [0.085, -1.30], [0.130, -1.00],
+            [0.200, -0.55], [0.255, -0.05], [0.275, 0.35], [0.262, 0.70],
+            [0.215, 1.00], [0.150, 1.27], [0.078, 1.47], [0.012, 1.58]
           ];
           var spline = new THREE.CatmullRomCurve3(prof.map(function (pt) { return new THREE.Vector3(pt[0], pt[1], 0); }));
-          var lathePts = spline.getPoints(20).map(function (v) { return new THREE.Vector2(Math.max(0.008, v.x), v.y); });
-          var sbg = new THREE.LatheGeometry(lathePts, segFor(18, 14, 10));
+          var lathePts = spline.getPoints(detailTier >= 3 ? 110 : 60).map(function (v) { return new THREE.Vector2(Math.max(0.008, v.x), v.y); });
+          var sbg = new THREE.LatheGeometry(lathePts, segFor(22, 16, 12));
           sbg.rotateX(Math.PI / 2);
-          sbg.scale(0.85, 0.95, 1.0);
+          sbg.scale(0.88, 1.0, 1.0);
+          (function () {
+            // flattened underside of the head and a slightly wedge-shaped snout
+            var p = sbg.attributes.position;
+            for (var i = 0; i < p.count; i++) {
+              var z = p.getZ(i), y = p.getY(i);
+              var hf = sstep(0.80, 1.50, z);
+              if (y < 0) y *= 1 - 0.50 * hf;
+              p.setY(i, y - 0.02 * hf);
+              p.setX(i, p.getX(i) * (1 + 0.12 * hf));
+            }
+          })();
           smoothNormals(sbg);
-          parts.push(makePart(sbg, 0, 0, 0, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: sharkPaint, grain: 0.04 }));
+          parts.push(makePart(sbg, 0, 0, 0, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: sharkPaint, grain: 0.03 }));
+          // heterocercal tail: long upper lobe with a notch, short lower lobe
           var sTail = finGeo([
-            [0.00, 0.05], [0.30, 0.44], [0.37, 0.40], [0.16, 0.02],
-            [0.28, -0.28], [0.22, -0.30], [0.00, -0.05]
+            [0.00, 0.07], [0.20, 0.36], [0.40, 0.74], [0.47, 0.73], [0.42, 0.56],
+            [0.34, 0.34], [0.21, 0.03], [0.33, -0.29], [0.26, -0.33], [0.10, -0.13], [0.00, -0.07]
           ]);
-          parts.push(makePart(sTail, 0, 0, -1.26, 0, 0, 0, 1.15, 1.15, 1, '#ffffff', 0, { tex: 'plain', paint: sharkTailPaint }));
-          var sDorsal = finGeo([[-0.30, 0.0], [-0.06, 0.33], [0.09, 0.29], [0.26, 0.0]]);
-          parts.push(makePart(sDorsal, 0, 0.28, 0.10, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: sharkFinPaint }));
-          var sPect = new THREE.SphereGeometry(1, segFor(9, 7, 6), segFor(6, 5, 4));
-          parts.push(makePart(sPect, 0.30, -0.16, 0.35, 0.15, 0.5, -0.9, 0.42, 0.05, 0.16, '#6d7984', 0, { tex: 'plain', paint: function (p, c) { if (p.x > 0.55) c.set('#14161a'); } }));
-          parts.push(makePart(sPect, -0.30, -0.16, 0.35, 0.15, -0.5, 0.9, 0.42, 0.05, 0.16, '#6d7984', 0, { tex: 'plain', paint: function (p, c) { if (p.x < -0.55) c.set('#14161a'); } }));
-          var sEye = new THREE.SphereGeometry(0.034, segFor(7, 6, 5), segFor(5, 4, 4));
-          parts.push(makePart(sEye, 0.17, 0.03, 1.02, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: eyePaint }));
-          parts.push(makePart(sEye, -0.17, 0.03, 1.02, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: eyePaint }));
+          parts.push(makePart(sTail, 0, 0, -1.50, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: sharkTailPaint }));
+          var sDorsal = finGeo([[-0.34, 0.0], [-0.12, 0.28], [0.03, 0.42], [0.10, 0.40], [0.12, 0.13], [0.27, 0.0]]);
+          parts.push(makePart(sDorsal, 0, 0.245, 0.28, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: sharkFinPaint }));
+          // second dorsal and anal fin, small, set well back
+          parts.push(makePart(sDorsal, 0, 0.125, -0.78, 0, 0, 0, 1, 0.36, 0.40, '#74766f', 0, { tex: 'plain' }));
+          parts.push(makePart(sDorsal, 0, -0.115, -0.84, 0, 0, 0, 1, -0.30, 0.36, '#bfc1ba', 0, { tex: 'plain' }));
+          // falcate pectorals held out and slightly down; small pelvics behind
+          var sPect = finGeo([[-0.17, 0.0], [-0.07, 0.28], [0.09, 0.56], [0.16, 0.55], [0.13, 0.22], [0.21, 0.0]]);
+          var pectPaint = function (p, c) { c.set('#74766f'); if (p.y > 0.43) c.set('#121316'); else if (p.y > 0.38) c.set('#c9cbc3'); };
+          parts.push(makePart(sPect, 0.185, -0.115, 0.56, 0, 0, -1.83, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: pectPaint }));
+          parts.push(makePart(sPect, -0.185, -0.115, 0.56, 0, 0, 1.83, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: pectPaint }));
+          parts.push(makePart(sPect, 0.12, -0.13, -0.40, 0, 0, -2.0, 1, 0.34, 0.42, '#8b8d85', 0, { tex: 'plain' }));
+          parts.push(makePart(sPect, -0.12, -0.13, -0.40, 0, 0, 2.0, 1, 0.34, 0.42, '#8b8d85', 0, { tex: 'plain' }));
+          var sEye = new THREE.SphereGeometry(0.024, segFor(9, 7, 5), segFor(7, 5, 4));
+          parts.push(makePart(sEye, 0.148, 0.035, 1.20, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: eyePaint }));
+          parts.push(makePart(sEye, -0.148, 0.035, 1.20, 0, 0, 0, 1, 1, 1, '#ffffff', 0, { tex: 'plain', paint: eyePaint }));
           sharkGroup = new THREE.Group();
           // slow lateral spine wave — a shark cruises on its whole rear body
-          var sharkMat = newSwimMat({ freq: 1.7, amp: 0.075, k: 2.3, bendA: 0.35, bendL: 1.7, phase: 0 }, 'swimSingle');
+          var sharkMat = newSwimMat({ freq: 1.7, amp: 0.095, k: 1.9, bendA: 0.55, bendL: 2.1, phase: 0 }, 'swimSingle');
           var sharkMesh = new THREE.Mesh(mergeParts(parts), sharkMat);
           sharkGroup.add(sharkMesh);
-          sharkGroup.scale.setScalar(0.78);
+          sharkGroup.scale.setScalar(0.64);
           sharkGroup.position.set(REEF_C.x + sharkState.r, sharkState.y, REEF_C.z);
           reefGroup.add(sharkGroup);
         })();
@@ -3460,7 +3715,12 @@
           turtleGroup.position.set(tx, ty, tz);
           turtleGroup.lookAt(_fc);
           for (var fi = 0; fi < turtleFlippers.length; fi++) {
-            turtleFlippers[fi].rotation.x = Math.sin(t * 1.7 + fi * 0.4) * 0.45;
+            // a real flap: the blade sweeps up and down about its root
+            // (right blade runs +X, left is its mirror), with a little
+            // feathering twist as it goes
+            var flapT = Math.sin(t * 1.7 + fi * 0.15);
+            turtleFlippers[fi].rotation.z = flapT * 0.48 * (fi === 0 ? 1 : -1);
+            turtleFlippers[fi].rotation.x = Math.cos(t * 1.7 + fi * 0.15) * 0.22;
           }
         }
         if (turtleGroup2) {
@@ -3777,10 +4037,10 @@
         // and every school count ~3x きれい; atlas 4096; detail tier 4
         // disables every LOD-style reduction (see segFor, and the adaptive
         // pixel-ratio step-down in the frame loop, which skips this tier).
-        ultra: { prCap: 99, seg: 1024, detailAmp: 0.85, micro: 1.6, fpsCap: 0, spray: 2600, fishA: 288, fishB: 162, fishC: 192, big: 30, anthias: 450, chromis: 216, fusilier: 126, tinyLife: 1, density: 3.15, detail: 4, dolphins: 10, seaLions: 4, atlas: 4096, refr: 1.0, post: true },
-        max: { prCap: 2.25, seg: 320, detailAmp: 0.62, micro: 1.0, fpsCap: 0,  spray: 1400, fishA: 96, fishB: 54, fishC: 64, big: 10, anthias: 150, chromis: 72, fusilier: 42, tinyLife: 1, density: 1.05, detail: 3, dolphins: 5, seaLions: 2, refr: 0.75, post: true },
-        mid: { prCap: 1.5, seg: 192, detailAmp: 0.56, micro: 0.55, fpsCap: 0,  spray: 550, fishA: 42, fishB: 24, fishC: 28, big: 6, anthias: 55, chromis: 28, fusilier: 16, tinyLife: 1, density: 0.7, detail: 2, dolphins: 3, seaLions: 2, refr: 0.5, post: true },
-        low: { prCap: 1.0, seg: 128, detailAmp: 0.42, micro: 0.0,  fpsCap: 30, spray: 260, fishA: 24, fishB: 14, fishC: 16, big: 4, anthias: 30, chromis: 14, fusilier: 8, tinyLife: 0, density: 0.45, detail: 1, dolphins: 2, seaLions: 1, refr: 0, post: false }
+        ultra: { prCap: 99, seg: 1024, detailAmp: 0.85, micro: 1.6, fpsCap: 0, spray: 2600, fishA: 288, fishB: 162, fishC: 192, big: 30, anthias: 450, chromis: 216, fusilier: 126, tinyLife: 1, density: 3.15, detail: 4, dolphins: 10, seaLions: 4, atlas: 4096, refr: 1.0, post: true, shadow: 4096, shadowR: 46 },
+        max: { prCap: 2.25, seg: 320, detailAmp: 0.62, micro: 1.0, fpsCap: 0,  spray: 1400, fishA: 96, fishB: 54, fishC: 64, big: 10, anthias: 150, chromis: 72, fusilier: 42, tinyLife: 1, density: 1.05, detail: 3, dolphins: 5, seaLions: 2, refr: 0.75, post: true, shadow: 2048, shadowR: 34 },
+        mid: { prCap: 1.5, seg: 192, detailAmp: 0.56, micro: 0.55, fpsCap: 0,  spray: 550, fishA: 42, fishB: 24, fishC: 28, big: 6, anthias: 55, chromis: 28, fusilier: 16, tinyLife: 1, density: 0.7, detail: 2, dolphins: 3, seaLions: 2, refr: 0.5, post: true, shadow: 1024, shadowR: 26 },
+        low: { prCap: 1.0, seg: 128, detailAmp: 0.42, micro: 0.0,  fpsCap: 30, spray: 260, fishA: 24, fishB: 14, fishC: 16, big: 4, anthias: 30, chromis: 14, fusilier: 8, tinyLife: 0, density: 0.45, detail: 1, dolphins: 2, seaLions: 1, refr: 0, post: false, shadow: 0, shadowR: 0 }
       };
       var qualityName = 'max';
       var prScale = 1.0; // adaptive safety step-down multiplier (severe stutter only)
@@ -4306,8 +4566,63 @@
           fx.ok = true;
         } catch (e) { fx.ok = false; }
       })();
+      /* Sun shadow pass. Underwater the sun's rays have been refracted
+         at the surface, so they are never flatter than ~48 degrees from
+         vertical whatever the time of day — the light camera looks down
+         that refracted direction. It is an orthographic box centred on
+         the player, snapped to whole texels so shadow edges do not crawl
+         as the camera moves. Only the reef group casts (drawn with a
+         depth-only override material); it is refreshed every other
+         frame, which fish shadows on sand cannot betray. Skipped above
+         water, where uShadowK fades the term out. */
+      var shadowCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 161);
+      var shadowMat = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide, fog: false });
+      var shadowRT = null, shadowSize = 0, shadowTick = 0;
+      var _shL = new THREE.Vector3(), _shC = new THREE.Vector3(), _shR = new THREE.Vector3(), _shU = new THREE.Vector3();
+      var _shBias = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
+      function renderShadow(q) {
+        if (!shadowRT || shadowSize !== q.shadow) {
+          if (shadowRT) { shadowRT.depthTexture.dispose(); shadowRT.dispose(); }
+          shadowSize = q.shadow;
+          shadowRT = new THREE.WebGLRenderTarget(shadowSize, shadowSize, { depthTexture: new THREE.DepthTexture(shadowSize, shadowSize) });
+          shared.tShadow.value = shadowRT.depthTexture;
+          shared.uShadowTexel.value = 1 / shadowSize;
+        }
+        var R = q.shadowR;
+        _shL.set(sunDir.x / 1.333, 0, sunDir.z / 1.333);
+        _shL.y = Math.sqrt(Math.max(0.01, 1 - _shL.x * _shL.x - _shL.z * _shL.z));
+        _shL.normalize();
+        shadowCam.left = -R; shadowCam.right = R; shadowCam.top = R; shadowCam.bottom = -R;
+        shadowCam.updateProjectionMatrix();
+        _shC.set(camera.position.x, -7, camera.position.z);
+        shadowCam.position.copy(_shC).addScaledVector(_shL, 80);
+        shadowCam.lookAt(_shC);
+        shadowCam.updateMatrixWorld();
+        // snap the box to the texel grid in light space
+        _shR.setFromMatrixColumn(shadowCam.matrixWorld, 0);
+        _shU.setFromMatrixColumn(shadowCam.matrixWorld, 1);
+        var tx = 2 * R / shadowSize;
+        var cr = _shC.dot(_shR), cu = _shC.dot(_shU);
+        shadowCam.position.addScaledVector(_shR, Math.round(cr / tx) * tx - cr).addScaledVector(_shU, Math.round(cu / tx) * tx - cu);
+        shadowCam.updateMatrixWorld();
+        shadowCam.matrixWorldInverse.copy(shadowCam.matrixWorld).invert();
+        shared.uShadowMat.value.copy(_shBias).multiply(shadowCam.projectionMatrix).multiply(shadowCam.matrixWorldInverse);
+        shared.uShadowDir.value.copy(_shL);
+        var kids = scene.children, vis = [];
+        for (var i = 0; i < kids.length; i++) { vis.push(kids[i].visible); kids[i].visible = kids[i] === reefGroup; }
+        scene.overrideMaterial = shadowMat;
+        renderer.setRenderTarget(shadowRT);
+        renderer.clear();
+        renderer.render(scene, shadowCam);
+        renderer.setRenderTarget(null);
+        scene.overrideMaterial = null;
+        for (var j = 0; j < kids.length; j++) kids[j].visible = vis[j];
+      }
       function renderFrame(renderY) {
         var q = QUALITY[qualityName];
+        var useSh = q.shadow > 0 && reefGroup && uw > 0.01;
+        shared.uShadowK.value = useSh ? uw : 0;
+        if (useSh && (shadowTick++ % 2 === 0 || shadowSize !== q.shadow)) renderShadow(q);
         var usePost = fx.ok && q.post;
         var useRefr = fx.ok && q.refr > 0 && water && renderY > -3.0;
         renderer.getDrawingBufferSize(_bufSize);
