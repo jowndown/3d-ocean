@@ -459,9 +459,16 @@
         [-34, -6, 8, 1.9], [8, 14, 9, 2.1], [-16, 22, 8, 1.8], [38, -38, 9, 2.2],
         [-44, -34, 9, 2.0], [20, -58, 10, 2.0], [-52, -52, 10, 1.9], [48, -18, 9, 2.0]
       ];
+      // Whole seabed lowered by this much from the original layout: the
+      // reef flat sits ~8m down (was ~4.7m, with bommie crowns almost
+      // breaking the surface) and the lagoon floor ~11m. Everything placed
+      // via seabedY follows automatically; the few fixed depths elsewhere
+      // (cruising heights, shader depth ramps, dive clamp) carry the
+      // same 3.5m shift.
+      var SEA_DROP = 3.5;
       function seabedY(x, z) {
         var d = Math.hypot(x, z);
-        var y = -7.3 - 7.0 * sstep(85, 190, d);
+        var y = -7.3 - SEA_DROP - 7.0 * sstep(85, 190, d);
         y += 0.55 * Math.sin(x * 0.045 + 1.3) * Math.cos(z * 0.05)
            + 0.30 * Math.sin(x * 0.11 + 0.7) * Math.sin(z * 0.09 + 2.1);
         // Main reef complex: a broad plateau (~135m x ~95m ellipse) centred
@@ -488,7 +495,7 @@
         // Deep drop-off on the open-water (north / -Z) side: beyond the
         // reef rim the bottom falls away as a reef wall to ~35-40m, the
         // only water deep enough for the whale. The lagoon side (z > -58)
-        // is untouched, and the player's dive clamp (-13.5m floor) keeps
+        // is untouched, and the player's dive clamp (-17m floor) keeps
         // them above the wall, looking down into the blue.
         var drop = sstep(-56, -128, z);
         y -= drop * 25.0;
@@ -1307,7 +1314,7 @@
           '  return min(pow(abs(c), 7.0), 1.5);',
           '}',
           'void main(){',
-          '  float depthF = clamp((-vWp.y - 1.5) / 11.0, 0.0, 1.0);',
+          '  float depthF = clamp((-vWp.y - 5.0) / 11.0, 0.0, 1.0);',
           '  float patchN = fbm(vWp.xz * 0.08);',
           // sand ripples: ~0.55m wavelength, one consistent current
           // direction, warped slightly so they never look machine-ruled.
@@ -1662,7 +1669,7 @@
                 ? 'float shL = sunShadowN(vWpL, normalize(vNwL), 0.05, 0.0005);'
                 : 'float shL = sunShadow(vWpL + normalize(vNwL) * 0.10, 0.0016);'),
               'outgoingLight *= mix(0.62, 1.0, shL);',
-              'float caDL = clamp(1.0 - (-vWpL.y) / 13.0, 0.10, 1.0);',
+              'float caDL = clamp(1.0 - (-vWpL.y - 3.5) / 13.0, 0.10, 1.0);',
               'float caL = causticLife(vWpL.xz * 0.32, uTimeL) + causticLife(vWpL.xz * 0.83 + 11.7, uTimeL * 1.35) * 0.55;',
               'outgoingLight += uSunColorL * (caL * shL * clamp(vNyL, 0.0, 1.0) * caDL * 0.22 * uUWL * clamp(uSunIL * 0.55, 0.0, 1.15));',
               // multi-scale detail: close-ups keep grain and mottling
@@ -1839,7 +1846,7 @@
           '  col += vTint * uSunColor * ndl * 0.12;',
           // caustics dancing across the soft corals / anemones, and a
           // backlight lift so thin blades and fans glow against the sun
-          '  float caD = clamp(1.0 - (-vWp.y) / 13.0, 0.10, 1.0);',
+          '  float caD = clamp(1.0 - (-vWp.y - 3.5) / 13.0, 0.10, 1.0);',
           '  float ca = causticLife(vWp.xz * 0.32, uTime) + causticLife(vWp.xz * 0.83 + 11.7, uTime * 1.35) * 0.55;',
           '  col += uSunColor * ca * clamp(N.y, 0.0, 1.0) * caD * 0.30 * uUW * clamp(uSunI * 0.55, 0.0, 1.15);',
           '  col += vTint * uSunColor * pow(1.0 - abs(N.y), 2.0) * 0.10 * uUW;',
@@ -2197,11 +2204,11 @@
       var turtleFlippers = [];
       // both turtles start ahead of the spawn point (the player faces -Z);
       // the second keeps a tight circuit that passes just in front of it
-      var turtleState = { a: -1.15, r: 26, y: -2.4 };
-      var turtleState2 = { a: -1.2, r: 5, y: -2.7, dz: 3.5 };
+      var turtleState = { a: -1.15, r: 26, y: -4.8 };
+      var turtleState2 = { a: -1.2, r: 5, y: -4.4, dz: 3.5 };
       var bubbleSrc = [];
       var sharkGroup = null;
-      var sharkState = { a: 2.1, r: 100, y: -3.4 };
+      var sharkState = { a: 2.1, r: 100, y: -5.6 };
       var rayGroup = null;
       var rayWings = [];
       var rayTail = null;
@@ -3404,7 +3411,7 @@
           var tParts = [makePart(tailGeo, 0, 0, -0.45, 0, 0, 0, 1, 1, 1, '#8a7554', 0, { tex: 'plain', grain: 0.1 })];
           rayTail = new THREE.Mesh(mergeParts(tParts), fishMat);
           rayGroup.add(rayTail);
-          rayGroup.position.set(REEF_C.x + 14, -5.5, REEF_C.z - 8);
+          rayGroup.position.set(REEF_C.x + 14, -9.0, REEF_C.z - 8);
           reefGroup.add(rayGroup);
         })();
 
@@ -3730,7 +3737,7 @@
         })();
 
         bubbleSrc = clusters.slice(0, 6).map(function (c) { return { x: c.x, y: c.y + 0.5, z: c.z }; });
-        if (!bubbleSrc.length) bubbleSrc = [{ x: REEF_C.x, y: -5, z: REEF_C.z }];
+        if (!bubbleSrc.length) bubbleSrc = [{ x: REEF_C.x, y: -8.5, z: REEF_C.z }];
         initBubbles();
         scene.add(reefGroup);
       }
@@ -4024,7 +4031,7 @@
       bubbles.renderOrder = 6;
       scene.add(bubbles);
       function resetBubble(i, randomY) {
-        var s = bubbleSrc.length ? bubbleSrc[Math.floor(Math.random() * bubbleSrc.length)] : { x: REEF_C.x, y: -5, z: REEF_C.z };
+        var s = bubbleSrc.length ? bubbleSrc[Math.floor(Math.random() * bubbleSrc.length)] : { x: REEF_C.x, y: -8.5, z: REEF_C.z };
         bubDat[i] = { x: s.x + (Math.random() - 0.5) * 1.4, z: s.z + (Math.random() - 0.5) * 1.4, y: randomY ? s.y + Math.random() * 4.5 : s.y, sp: 0.5 + Math.random() * 0.5, seed: Math.random() * 10 };
       }
       function initBubbles() { for (var i = 0; i < BUB_MAX; i++) resetBubble(i, true); }
@@ -4074,7 +4081,7 @@
           var w = 3 + rrnd() * 3.5;
           var mat = new THREE.MeshBasicMaterial({ map: rayTex, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false });
           var mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, 18), mat);
-          mesh.position.set(REEF_C.x - 26 + rrnd() * 56, -3.4, REEF_C.z - 24 + rrnd() * 48);
+          mesh.position.set(REEF_C.x - 26 + rrnd() * 56, -5.6, REEF_C.z - 24 + rrnd() * 48);
           mesh.rotation.z = 0.30;
           mesh.renderOrder = 4;
           scene.add(mesh);
@@ -4231,7 +4238,7 @@
           var d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
           if (pinchDist > 0) {
             targetY += (pinchDist - d) * 0.03;
-            targetY = Math.max(-12.5, Math.min(16, targetY));
+            targetY = Math.max(-16, Math.min(16, targetY));
           }
           pinchDist = d;
         }
@@ -4243,7 +4250,7 @@
       canvas.addEventListener('wheel', function (e) {
         e.preventDefault();
         targetY += e.deltaY * 0.012;
-        targetY = Math.max(-12.5, Math.min(16, targetY));
+        targetY = Math.max(-16, Math.min(16, targetY));
         markInput();
       }, { passive: false });
       canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
@@ -4656,7 +4663,7 @@
         _shL.normalize();
         shadowCam.left = -R; shadowCam.right = R; shadowCam.top = R; shadowCam.bottom = -R;
         shadowCam.updateProjectionMatrix();
-        _shC.set(camera.position.x, -7, camera.position.z);
+        _shC.set(camera.position.x, -10, camera.position.z);
         shadowCam.position.copy(_shC).addScaledVector(_shL, 80);
         shadowCam.lookAt(_shC);
         shadowCam.updateMatrixWorld();
@@ -4775,7 +4782,7 @@
           var riseIn = btnRise || keys.KeyE || keys.Space;
           if (diveIn) targetY -= 3.4 * dt;
           if (riseIn) targetY += 3.4 * dt;
-          var minCamY = Math.max(seabedY(boatPos.x, boatPos.y) + 0.75, -13.5);
+          var minCamY = Math.max(seabedY(boatPos.x, boatPos.y) + 0.75, -17);
           targetY = Math.max(minCamY, Math.min(16, targetY));
           camY += (targetY - camY) * Math.min(1, dt * 2.8);
           if (camY < minCamY) camY = minCamY;
